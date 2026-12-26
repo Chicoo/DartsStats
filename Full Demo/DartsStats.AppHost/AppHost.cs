@@ -3,8 +3,22 @@ using DevProxy.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Cryptography;
+using Microsoft.Extensions.Options;
 
+#pragma warning disable ASPIRERESOURCETRAITS001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
 var builder = DistributedApplication.CreateBuilder(args);
+
+
+var infrastructureGroup = builder.AddDashboardGroup("infrastructure");
+var dartsGroup = builder.AddDashboardGroup("darts-application").WithDisplayOrder(1);
+var protomapsGroup = builder.AddDashboardGroup("protomaps-stack");
+var userManagementGroup = builder.AddDashboardGroup("user-management-stack");
+var developmentToolsGroup = builder.AddDashboardGroup("development-tools");
+
+
+var keycloakParameterGroup = builder.AddDashboardParameterGroup("keycloak-parameters");
+var protomapsParameterGroup = builder.AddDashboardParameterGroup("protomaps-parameters");
+var userManagementParameterGroup = builder.AddDashboardParameterGroup("user-management-parameters");
 
 var compose = builder.AddDockerComposeEnvironment("dartsstats-compose");
 compose.Resource.DefaultNetworkName = "darts-stats";
@@ -21,13 +35,16 @@ if (!int.TryParse(builder.Configuration["Keycloak:Port"], out var keycloak_port)
 }
 
 var sqlServer = builder.AddSqlServer("sqlserver")
+    .WithParentRelationship(infrastructureGroup)
     .WithLifetime(ContainerLifetime.Persistent)
-    .WithDbGate()
+    .WithDbGate(options => options.WithParentRelationship(infrastructureGroup))
     .WithDataVolume()
     .AddDatabase("dartsstats", "DartsStats");
 
 var keycloak = builder.AddKeycloak("keycloak", keycloak_port, keycloak_username, keycloak_password)
+    .WithParentRelationship(infrastructureGroup)
     .WithImageTag("latest")
+    .WithTags("infrastructure", "keycloak")
     .WithLifetime(ContainerLifetime.Persistent)
     .WithDataVolume()
     .WithRealmImport("../data/keycloak")
@@ -42,10 +59,12 @@ var keycloak = builder.AddKeycloak("keycloak", keycloak_port, keycloak_username,
         ];
     });
 
-keycloak_username.WithParentRelationship(keycloak);
-keycloak_password.WithParentRelationship(keycloak);
+
+keycloak_username.WithParentRelationship(keycloakParameterGroup);
+keycloak_password.WithParentRelationship(keycloakParameterGroup);
 
 var redis = builder.AddRedis("redis", port: 6380)
+    .WithParentRelationship(infrastructureGroup)
     .WithRedisInsight()
     .WithRedisCommander()
     .WithLifetime(ContainerLifetime.Persistent)
@@ -69,6 +88,7 @@ redis.WithCommand("clear-data", "Clear Redis Data", async context =>
 });
 
 var devProxy = builder.AddDevProxyContainer("devproxy")
+    .WithParentRelationship(developmentToolsGroup)
     .WithDeveloperCertificateTrust(true)
     .WithConfigFolder("../data/devproxy")
     .WithConfigFile("./devproxy.json")
@@ -76,8 +96,11 @@ var devProxy = builder.AddDevProxyContainer("devproxy")
     .WithExplicitStart()
     .WithUrlsToWatch(() => [$"https://en.wikipedia.org/*"]);
 
-var api = builder.AddProject<Projects.DartsStats_Api>("dartsapi")
+
+var api = builder.AddDotnetProject("dartsapi", "../server/DartsStats.Api.csproj")
+    .WithParentRelationship(dartsGroup)
     .WaitFor(keycloak)
+    .WithTags("backend")
     .WithEnvironment("Keycloak__Authority", $"{keycloak.GetEndpoint("http")}/realms/dartsstats")
     .WithReference(redis)
     .WaitFor(redis)
@@ -110,7 +133,10 @@ var api = builder.AddProject<Projects.DartsStats_Api>("dartsapi")
 
 var protomapsFilePath = builder.AddParameter("protomaps-file-path");
 
-var protomaps = builder.AddProject<Projects.Protomaps_Host>("protomaps", launchProfileName: "https")
+var protomaps = builder.AddDotnetProject("protomaps", "../Services/Protomaps/Protomaps.Host/Protomaps.Host.csproj",
+    options => options.LaunchProfileName = "https")
+    .WithTags("backend")
+    .WithParentRelationship(protomapsGroup)
     .WithEnvironment("Protomaps__FilePath", protomapsFilePath)
     .WithHttpHealthCheck("/healthz")
     .WithExternalHttpEndpoints()
@@ -124,9 +150,10 @@ var protomaps = builder.AddProject<Projects.Protomaps_Host>("protomaps", launchP
         });
     });
 
-protomapsFilePath.WithParentRelationship(protomaps);
+protomapsFilePath.WithParentRelationship(protomapsParameterGroup);
 
 builder.AddJavaScriptApp("protomaps-demo", "../Services/Protomaps/Protomaps.Demo", "start")
+    .WithTags("frontend")
     .WithHttpEndpoint(env: "PORT")
     .WithEnvironment("PROTOMAPS_HTTP", protomaps.GetEndpoint("http"))
     .WithReference(protomaps)
@@ -135,6 +162,8 @@ builder.AddJavaScriptApp("protomaps-demo", "../Services/Protomaps/Protomaps.Demo
     .WithExternalHttpEndpoints();
 
 var frontend = builder.AddViteApp("frontend", "../client", "dev")
+    .WithParentRelationship(dartsGroup)
+    .WithTags("frontend")
     .WithReference(protomaps)
     .WithEnvironment("PROTOMAPS_HTTP", protomaps.GetEndpoint("http"))
     .WithReference(api)
@@ -156,8 +185,15 @@ var managementAdminSecret = builder.AddParameter("user-management-admin-secret",
     new GenerateParameterDefault { MinLength = 32, Special = false }, secret: true, persist: true);
 var demoAdminPassword = builder.AddParameter("user-management-demo-admin-password", secret: true);
 
-var managementProvisioning = builder.AddProject<Projects.UserManagement_Host>("user-management-provisioning", launchProfileName: null)
+managementPublicUrl.WithParentRelationship(userManagementParameterGroup);
+managementClientSecret.WithParentRelationship(userManagementParameterGroup);
+managementAdminSecret.WithParentRelationship(userManagementParameterGroup);
+demoAdminPassword.WithParentRelationship(userManagementParameterGroup);
+
+var managementProvisioning = builder.AddDotnetProject("user-management-provisioning", "../Services/UserManagement/UserManagement.Host/UserManagement.Host.csproj",
+    options => options.ExcludeLaunchProfile = true)
     .WithArgs("--provision")
+    .WithTags("backend")
     .WithReference(keycloak)
     .WaitFor(keycloak)
     .WithEnvironment("Keycloak__BaseUrl", keycloak.GetEndpoint("http"))
@@ -168,11 +204,13 @@ var managementProvisioning = builder.AddProject<Projects.UserManagement_Host>("u
     .WithEnvironment("Bootstrap__Password", keycloak_password)
     .WithEnvironment("Bootstrap__SeedAdmin", builder.ExecutionContext.IsRunMode ? "true" : "false")
     .WithEnvironment("Bootstrap__DemoAdminPassword", demoAdminPassword)
-    .WithParentRelationship(keycloak)
+    .WithParentRelationship(userManagementGroup)
     .PublishAsDockerFile(container => container.WithArgs("--provision"));
 
-var managementApi = builder.AddProject<Projects.UserManagement_Host>("user-management")
+var managementApi = builder.AddDotnetProject("user-management", "../Services/UserManagement/UserManagement.Host/UserManagement.Host.csproj")
+    .WithParentRelationship(userManagementGroup)
     .WithReference(keycloak)
+    .WithTags("backend")
     .WaitForCompletion(managementProvisioning)
     .WithEnvironment("Keycloak__BaseUrl", keycloak.GetEndpoint("http"))
     .WithEnvironment("Keycloak__PublicUrl", managementPublicUrl)
@@ -186,6 +224,8 @@ var managementApi = builder.AddProject<Projects.UserManagement_Host>("user-manag
         Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "../Services/UserManagement/Dockerfile")), null)));
 
 var managementWeb = builder.AddViteApp("user-management-web", "../Services/UserManagement/UserManagement.Web", "dev")
+    .WithNpm(install: false)
+    .WithTags("frontend")
     .WithEndpoint("http", endpoint => { endpoint.UriScheme = "https"; endpoint.Port = 5178; })
     .WithEnvironment("USER_MANAGEMENT_API", managementApi.GetEndpoint("https"))
     .WithEnvironment("VITE_DARTS_URL", frontend.GetEndpoint("http"))
@@ -195,5 +235,6 @@ var managementWeb = builder.AddViteApp("user-management-web", "../Services/UserM
     .ExcludeFromManifest();
 
 frontend.WithEnvironment("VITE_USER_MANAGEMENT_URL", managementPublicUrl);
+#pragma warning restore ASPIRERESOURCETRAITS001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
 
 builder.Build().Run();
